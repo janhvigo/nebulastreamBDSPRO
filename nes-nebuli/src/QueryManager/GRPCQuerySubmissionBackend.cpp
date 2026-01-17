@@ -15,90 +15,121 @@
 #include <QueryManager/GRPCQuerySubmissionBackend.hpp>
 
 #include <chrono>
-#include <cmath>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <utility>
+
 #include <Identifiers/Identifiers.hpp>
 #include <Listeners/QueryLog.hpp>
 #include <Plans/LogicalPlan.hpp>
-#include <QueryManager/QueryManager.hpp>
 #include <Runtime/Execution/QueryStatus.hpp>
 #include <Serialization/QueryPlanSerializationUtil.hpp>
 #include <Util/Logger/Logger.hpp>
+#include <WorkerStatus.hpp>
+
 #include <google/protobuf/empty.pb.h>
 #include <grpcpp/client_context.h>
-#include <grpcpp/create_channel.h> /// Both are needed, clang-tidy complains otherwise
+#include <grpcpp/create_channel.h>
 #include <grpcpp/security/credentials.h>
 #include <grpcpp/support/status.h>
 #include <magic_enum/magic_enum.hpp>
+
 #include <ErrorHandling.hpp>
 #include <SingleNodeWorkerRPCService.grpc.pb.h>
 #include <SingleNodeWorkerRPCService.pb.h>
-#include <WorkerStatus.hpp>
+
+#include <QueryManager/FileQueryPlanStore.h>
 
 namespace NES
 {
+
 GRPCQuerySubmissionBackend::GRPCQuerySubmissionBackend(WorkerConfig config)
-    : stub{WorkerRPCService::NewStub(grpc::CreateChannel(config.grpc.getRawValue(), grpc::InsecureChannelCredentials()))}
+    : stub{WorkerRPCService::NewStub(
+          grpc::CreateChannel(
+              config.grpc.getRawValue(),
+              grpc::InsecureChannelCredentials()))}
+    , planStore{std::make_unique<FileQueryPlanStore>(
+          "/tmp/nes-worker-store/" + config.grpc.getRawValue() )} // Janhvi
     , workerConfig{std::move(config)}
 {
 }
 
-std::expected<LocalQueryId, Exception> GRPCQuerySubmissionBackend::registerQuery(LogicalPlan localPlan)
+std::expected<LocalQueryId, Exception>
+GRPCQuerySubmissionBackend::registerQuery(LogicalPlan localPlan)
 {
     grpc::ClientContext context;
-    RegisterQueryReply reply;
     RegisterQueryRequest request;
-    request.mutable_queryplan()->CopyFrom(QueryPlanSerializationUtil::serializeQueryPlan(localPlan));
+    RegisterQueryReply reply;
+
+    request.mutable_queryplan()->CopyFrom(
+        QueryPlanSerializationUtil::serializeQueryPlan(localPlan));
+
     const auto status = stub->RegisterQuery(&context, request, &reply);
-    if (status.ok())
+    if (!status.ok())
     {
-        NES_DEBUG("Registration to node {} was successful.", workerConfig.grpc);
-        return LocalQueryId{reply.queryid()};
+        return std::unexpected{QueryRegistrationFailed(
+            "Status: {}\nMessage: {}\nDetail: {}",
+            magic_enum::enum_name(status.error_code()),
+            status.error_message(),
+            status.error_details())};
     }
-    return std::unexpected{QueryRegistrationFailed(
-        "Status: {}\nMessage: {}\nDetail: {}", magic_enum::enum_name(status.error_code()), status.error_message(), status.error_details())};
+
+    // Persist logical plan AFTER successful registration
+    const auto localId = LocalQueryId{reply.queryid()};
+    planStore->persist(localId, localPlan);
+
+    NES_DEBUG("Registration to node {} was successful.", workerConfig.grpc);
+    return localId;
+
 }
 
-std::expected<void, Exception> GRPCQuerySubmissionBackend::start(LocalQueryId queryId)
+std::expected<void, Exception>
+GRPCQuerySubmissionBackend::start(LocalQueryId queryId)
 {
     grpc::ClientContext context;
     StartQueryRequest request;
     google::protobuf::Empty response;
+
     request.set_queryid(queryId.getRawValue());
+
     const auto status = stub->StartQuery(&context, request, &response);
     if (status.ok())
     {
-        NES_DEBUG("Starting query {} on node {} was successful.", queryId, workerConfig.grpc);
+        NES_DEBUG("Starting query {} on node {} was successful.",
+                  queryId,
+                  workerConfig.grpc);
         return {};
     }
 
     return std::unexpected{QueryStartFailed(
-        "Status: {}\nMessage: {}\nDetail: {}", magic_enum::enum_name(status.error_code()), status.error_message(), status.error_details())};
+        "Status: {}\nMessage: {}\nDetail: {}",
+        magic_enum::enum_name(status.error_code()),
+        status.error_message(),
+        status.error_details())};
 }
 
-std::expected<LocalQueryStatus, Exception> GRPCQuerySubmissionBackend::status(LocalQueryId queryId) const
+std::expected<LocalQueryStatus, Exception>
+GRPCQuerySubmissionBackend::status(LocalQueryId queryId) const
 {
     grpc::ClientContext context;
     QueryStatusRequest request;
-    request.set_queryid(queryId.getRawValue());
     QueryStatusReply response;
 
-    if (const auto status = stub->RequestQueryStatus(&context, request, &response); status.ok())
-    {
-        NES_DEBUG("Status of query {} on node {} was successful.", queryId, workerConfig.grpc);
-    }
-    else
+    request.set_queryid(queryId.getRawValue());
+
+    const auto status =
+        stub->RequestQueryStatus(&context, request, &response);
+
+    if (!status.ok())
     {
         if (status.error_code() == grpc::StatusCode::NOT_FOUND)
         {
-            /// separate exception so that the embedded worker query manager can give back the same exception
             return std::unexpected{QueryNotFound("{}", queryId)};
         }
+
         return std::unexpected{QueryStatusFailed(
-            "Could not request status for query {}.\nStatus: {}\nMessage: {}\nDetail: {}",
+            "Could not request status for query {}.\n"
+            "Status: {}\nMessage: {}\nDetail: {}",
             queryId,
             magic_enum::enum_name(status.error_code()),
             status.error_message(),
@@ -106,84 +137,123 @@ std::expected<LocalQueryStatus, Exception> GRPCQuerySubmissionBackend::status(Lo
     }
 
     QueryMetrics metrics;
-    const std::chrono::system_clock::time_point startTimePoint(std::chrono::milliseconds(response.metrics().startunixtimeinms()));
-    const std::chrono::system_clock::time_point runningTimePoint(std::chrono::milliseconds(response.metrics().runningunixtimeinms()));
-    const std::chrono::system_clock::time_point stopTimePoint(std::chrono::milliseconds(response.metrics().stopunixtimeinms()));
-    metrics.start = startTimePoint;
-    metrics.running = runningTimePoint;
-    metrics.stop = stopTimePoint;
+    metrics.start = std::chrono::system_clock::time_point{
+        std::chrono::milliseconds(response.metrics().startunixtimeinms())};
+    metrics.running = std::chrono::system_clock::time_point{
+        std::chrono::milliseconds(response.metrics().runningunixtimeinms())};
+    metrics.stop = std::chrono::system_clock::time_point{
+        std::chrono::milliseconds(response.metrics().stopunixtimeinms())};
 
     if (response.metrics().has_error())
     {
-        const auto& runError = response.metrics().error();
-        const Exception exception(runError.message(), runError.code());
-        metrics.error = exception;
+        const auto& err = response.metrics().error();
+        metrics.error = Exception(err.message(), err.code());
     }
 
-    auto state = magic_enum::enum_cast<QueryState>(static_cast<uint8_t>(response.state()));
+    auto state = magic_enum::enum_cast<QueryState>(
+        static_cast<uint8_t>(response.state()));
     if (!state)
     {
-        return std::unexpected{
-            QueryStatusFailed("Unknown query state `{}` for query: {}", magic_enum::enum_name(response.state()), queryId)};
+        return std::unexpected{QueryStatusFailed(
+            "Unknown query state `{}` for query {}",
+            magic_enum::enum_name(response.state()),
+            queryId)};
     }
-    return LocalQueryStatus(LocalQueryId{response.queryid()}, *state, metrics);
+
+    return LocalQueryStatus(
+        LocalQueryId{response.queryid()},
+        *state,
+        metrics);
 }
 
-std::expected<WorkerStatus, Exception> GRPCQuerySubmissionBackend::workerStatus(std::chrono::system_clock::time_point after) const
+std::expected<WorkerStatus, Exception>
+GRPCQuerySubmissionBackend::workerStatus(
+    std::chrono::system_clock::time_point after) const
 {
     grpc::ClientContext context;
     WorkerStatusRequest request;
     WorkerStatusResponse response;
+
     request.set_after_unix_timestamp_in_milli_seconds(
-        std::chrono::duration_cast<std::chrono::milliseconds>(after.time_since_epoch()).count());
-    const auto responseCode = stub->RequestStatus(&context, request, &response);
-    if (!responseCode.ok())
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            after.time_since_epoch()).count());
+
+    const auto status =
+        stub->RequestStatus(&context, request, &response);
+
+    if (!status.ok())
     {
-        return std::unexpected(UnknownException("GRPC Status: {}", responseCode.error_message()));
+        return std::unexpected{
+            UnknownException("GRPC Status: {}", status.error_message())};
     }
+
     return deserializeWorkerStatus(&response);
 }
 
-std::expected<void, Exception> GRPCQuerySubmissionBackend::stop(LocalQueryId queryId)
+std::expected<void, Exception>
+GRPCQuerySubmissionBackend::stop(LocalQueryId queryId)
 {
     grpc::ClientContext context;
     StopQueryRequest request;
+    google::protobuf::Empty response;
+
     request.set_queryid(queryId.getRawValue());
     request.set_terminationtype(StopQueryRequest::Graceful);
-    google::protobuf::Empty response;
 
     const auto status = stub->StopQuery(&context, request, &response);
     if (status.ok())
     {
-        NES_DEBUG("Stopping query {} on node {} was successful.", queryId, workerConfig.grpc);
+        NES_DEBUG("Stopping query {} on node {} was successful.",
+                  queryId,
+                  workerConfig.grpc);
         return {};
     }
 
-    return std::unexpected{NES::QueryStopFailed(
-        "Status: {}\nMessage: {}\nDetail: {}", magic_enum::enum_name(status.error_code()), status.error_message(), status.error_details())};
+    return std::unexpected{QueryStopFailed(
+        "Status: {}\nMessage: {}\nDetail: {}",
+        magic_enum::enum_name(status.error_code()),
+        status.error_message(),
+        status.error_details())};
 }
 
-std::expected<void, Exception> GRPCQuerySubmissionBackend::unregister(LocalQueryId queryId)
+std::expected<void, Exception>
+GRPCQuerySubmissionBackend::unregister(LocalQueryId queryId)
 {
     grpc::ClientContext context;
     UnregisterQueryRequest request;
     google::protobuf::Empty response;
+
     request.set_queryid(queryId.getRawValue());
 
-    const auto status = stub->UnregisterQuery(&context, request, &response);
-    if (status.ok())
+    const auto status =
+        stub->UnregisterQuery(&context, request, &response);
+
+    if (!status.ok())
     {
-        NES_DEBUG("Unregister of query {} on node {} was successful.", queryId, workerConfig.grpc);
-        return {};
+        return std::unexpected{QueryUnregistrationFailed(
+            "Status: {}\nMessage: {}\nDetail: {}",
+            magic_enum::enum_name(status.error_code()),
+            status.error_message(),
+            status.error_details())};
     }
 
-    return std::unexpected{QueryUnregistrationFailed(
-        "Status: {}\nMessage: {}\nDetail: {}", magic_enum::enum_name(status.error_code()), status.error_message(), status.error_details())};
+    planStore->erase(queryId);
+
+    NES_DEBUG("Unregister of query {} on node {} was successful.",
+              queryId,
+              workerConfig.grpc);
+    return {};
+
+
 }
+
 
 BackendProvider createGRPCBackend()
 {
-    return [](const WorkerConfig& config) { return std::make_unique<GRPCQuerySubmissionBackend>(config); };
+    return [](const WorkerConfig& config)
+    {
+        return std::make_unique<GRPCQuerySubmissionBackend>(config);
+    };
 }
 
-}
+} // namespace NES

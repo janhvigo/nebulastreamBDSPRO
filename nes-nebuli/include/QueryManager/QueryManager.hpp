@@ -114,8 +114,6 @@ class QueryManager
 private:
     QueryManagerState state;
     QueryManagerBackends backends;
-    std::unique_ptr<QueryPlanStore> planStore;
-
 public:
     QueryManager(SharedPtr<WorkerCatalog> workerCatalog,
                  BackendProvider provider,

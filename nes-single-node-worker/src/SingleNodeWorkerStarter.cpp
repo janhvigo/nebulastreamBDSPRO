@@ -19,6 +19,7 @@ namespace
 {
 std::binary_semaphore shutdownBarrier{0};
 
+
 void signalHandler(int signal)
 {
     NES_INFO("Received signal {}. Shutting down.", signal);
@@ -54,7 +55,7 @@ int main(int argc, const char* argv[])
         }
 
         const auto workerId =
-            NES::WorkerId(configuration->connection.getValue().toString());
+            NES::WorkerId(configuration->grpcAddressUri.getValue().toString());
 
         NES::Thread::initializeThread(workerId, "main");
 

@@ -55,6 +55,7 @@
 extern void initReceiverService(const std::string& connectionAddr, const NES::WorkerId& workerId);
 extern void initSenderService(const std::string& connectionAddr, const NES::WorkerId& workerId);
 
+
 namespace NES
 {
 
@@ -87,7 +88,14 @@ SingleNodeWorker::SingleNodeWorker(const SingleNodeWorkerConfiguration& configur
     if (!configuration.queryPlanStoreDir.getValue().empty())
     {
         const auto baseDir = std::filesystem::path(configuration.queryPlanStoreDir.getValue());
-        const auto workerDir = baseDir / fmt::format("{}", workerId);
+
+        std::string workerKey = fmt::format("{}", workerId);
+        // make it filesystem-safe
+        std::replace(workerKey.begin(), workerKey.end(), '/', '_');
+        std::replace(workerKey.begin(), workerKey.end(), '\\', '_'); // for safety
+
+        const auto workerDir = baseDir / workerKey;
+
 
         std::error_code ec;
         std::filesystem::create_directories(workerDir, ec);
@@ -98,7 +106,7 @@ SingleNodeWorker::SingleNodeWorker(const SingleNodeWorkerConfiguration& configur
         }
         else
         {
-            planStore = std::make_unique<FileWorkerQueryPlanStore>(baseDir); // NOT WORKER DIR
+            planStore = std::make_unique<FileWorkerQueryPlanStore>(workerDir); // WORKER DIR
         }
     }
     else
@@ -139,6 +147,7 @@ SingleNodeWorker::SingleNodeWorker(const SingleNodeWorkerConfiguration& configur
                 // IMPORTANT: registerQuery() will attempt to persist again.
                 // This is okay because FileWorkerQueryPlanStore::persist should overwrite idempotently.
                 const auto res = registerQuery(std::move(planCopy));
+                NES_ERROR("REGISTER QUERY CALLED ON WORKER {}", workerId);
                 if (!res)
                 {
                     NES_ERROR("SingleNodeWorker: failed to re-register restored plan {}: {}", localId, res.error().what());

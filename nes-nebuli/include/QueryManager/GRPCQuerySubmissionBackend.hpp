@@ -25,11 +25,14 @@
 #include <SingleNodeWorkerRPCService.grpc.pb.h>
 #include <WorkerStatus.hpp>
 
+#include "FileQueryPlanStore.h"
+
 namespace NES
 {
 class GRPCQuerySubmissionBackend final : public QuerySubmissionBackend
 {
     std::unique_ptr<WorkerRPCService::Stub> stub;
+    std::unique_ptr<FileQueryPlanStore> planStore;
     WorkerConfig workerConfig;
 
 public:

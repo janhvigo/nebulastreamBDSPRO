@@ -2,25 +2,28 @@
 #define NEBULASTREAM_FILEQUERYPLANSTORE_H
 
 #include <filesystem>
-#include <QueryManager/QueryPlanStore.h>
+#include <unordered_map>
+
+#include <Identifiers/Identifiers.hpp>
+#include <Plans/LogicalPlan.hpp>
 
 namespace NES {
 
-class FileQueryPlanStore : public QueryPlanStore {
+class FileQueryPlanStore {
 public:
-  explicit FileQueryPlanStore(std::filesystem::path dir);
+    explicit FileQueryPlanStore(std::filesystem::path dir);
 
-  void persist(const DistributedQueryId&,
-               const LogicalPlan&) override;
+    void persist(const LocalQueryId& id,
+                 const LogicalPlan& plan);
 
-  void erase(const DistributedQueryId&) override;
+    void erase(const LocalQueryId& id);
 
-  StoredPlans loadAll() override;
+    std::unordered_map<LocalQueryId, LogicalPlan> loadAll() const;
 
 private:
-  std::filesystem::path baseDir;
+    std::filesystem::path baseDir;
 };
 
 } // namespace NES
 
-#endif // NEBULASTREAM_FILEQUERYPLANSTORE_H
+#endif

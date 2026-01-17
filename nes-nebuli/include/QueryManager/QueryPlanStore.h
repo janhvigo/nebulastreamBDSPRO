@@ -13,7 +13,7 @@ public:
     virtual ~QueryPlanStore() = default;
 
     virtual void persist(
-        const DistributedQueryId&,
+        const GrpcAddr&,
         const LogicalPlan&) = 0;
 
     virtual void erase(const DistributedQueryId&) = 0;

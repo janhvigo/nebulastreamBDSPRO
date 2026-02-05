@@ -14,6 +14,7 @@
 
 #include <GrpcService.hpp>
 
+#include <chrono>
 #include <exception>
 #include <string>
 #include <utility>
@@ -29,6 +30,7 @@
 #include <grpcpp/support/status.h>
 #include <ErrorHandling.hpp>
 #include <SingleNodeWorkerRPCService.pb.h>
+#include <WorkerStatus.hpp>
 
 namespace NES
 {
@@ -85,7 +87,7 @@ grpc::Status GRPCServer::RegisterQuery(grpc::ServerContext* context, const Regis
 
 grpc::Status GRPCServer::UnregisterQuery(grpc::ServerContext* context, const UnregisterQueryRequest* request, google::protobuf::Empty*)
 {
-    const auto queryId = QueryId(request->queryid());
+    const auto queryId = LocalQueryId(request->queryid());
     CPPTRACE_TRY
     {
         getValueOrThrow(delegate.unregisterQuery(queryId));
@@ -99,12 +101,12 @@ grpc::Status GRPCServer::UnregisterQuery(grpc::ServerContext* context, const Unr
     {
         return handleError(e, context);
     }
-    return {grpc::INTERNAL, "unkown exception"};
+    return {grpc::INTERNAL, "unknown exception"};
 }
 
 grpc::Status GRPCServer::StartQuery(grpc::ServerContext* context, const StartQueryRequest* request, google::protobuf::Empty*)
 {
-    const auto queryId = QueryId(request->queryid());
+    const auto queryId = LocalQueryId(request->queryid());
     CPPTRACE_TRY
     {
         getValueOrThrow(delegate.startQuery(queryId));
@@ -123,7 +125,7 @@ grpc::Status GRPCServer::StartQuery(grpc::ServerContext* context, const StartQue
 
 grpc::Status GRPCServer::StopQuery(grpc::ServerContext* context, const StopQueryRequest* request, google::protobuf::Empty*)
 {
-    const auto queryId = QueryId(request->queryid());
+    const auto queryId = LocalQueryId(request->queryid());
     const auto terminationType = static_cast<QueryTerminationType>(request->terminationtype());
     CPPTRACE_TRY
     {
@@ -145,7 +147,7 @@ grpc::Status GRPCServer::RequestQueryStatus(grpc::ServerContext* context, const 
 {
     CPPTRACE_TRY
     {
-        const auto queryId = QueryId{request->queryid()};
+        const auto queryId = LocalQueryId{request->queryid()};
         reply->set_queryid(queryId.getRawValue());
         if (const auto queryStatus = delegate.getQueryStatus(queryId); queryStatus.has_value())
         {
@@ -197,7 +199,7 @@ grpc::Status GRPCServer::RequestQueryLog(grpc::ServerContext* context, const Que
 {
     CPPTRACE_TRY
     {
-        auto queryId = QueryId(request->queryid());
+        auto queryId = LocalQueryId(request->queryid());
         auto log = delegate.getQueryLog(queryId);
         if (log.has_value())
         {
@@ -232,7 +234,29 @@ grpc::Status GRPCServer::RequestQueryLog(grpc::ServerContext* context, const Que
     {
         return handleError(e, context);
     }
-    return {grpc::INTERNAL, "unkown exception"};
+    return {grpc::INTERNAL, "unknown exception"};
+}
+
+grpc::Status GRPCServer::RequestStatus(grpc::ServerContext* context, const WorkerStatusRequest* request, WorkerStatusResponse* response)
+{
+    CPPTRACE_TRY
+    {
+        const auto status = delegate.getWorkerStatus(
+            std::chrono::system_clock::time_point(std::chrono::milliseconds(request->after_unix_timestamp_in_milli_seconds())));
+
+        serializeWorkerStatus(status, response);
+
+        return grpc::Status::OK;
+    }
+    CPPTRACE_CATCH(const Exception& e)
+    {
+        return handleError(e, context);
+    }
+    CPPTRACE_CATCH_ALT(const std::exception& e)
+    {
+        return handleError(e, context);
+    }
+    return {grpc::INTERNAL, "unknown exception"};
 }
 
 }

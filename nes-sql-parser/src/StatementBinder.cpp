@@ -14,8 +14,8 @@
 
 #include <SQLQueryParser/StatementBinder.hpp>
 
-#include <cctype>
-#include <climits>
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <expected>
@@ -50,9 +50,10 @@
 #include <DataTypes/DataType.hpp>
 #include <DataTypes/Schema.hpp>
 #include <Plans/LogicalPlan.hpp>
-#include <Sinks/SinkDescriptor.hpp>
 #include <Sources/LogicalSource.hpp>
 #include <Sources/SourceCatalog.hpp>
+#include <Util/URI.hpp>
+#include <Util/UUID.hpp>
 #include <ErrorHandling.hpp>
 
 #include <CommonParserFunctions.hpp>
@@ -85,6 +86,11 @@ public:
         return {bindIdentifier(showFilterAST->attr), bindLiteral(showFilterAST->value)};
     }
 
+    std::pair<std::string, Literal> bindDropFilter(const AntlrSQLParser::DropFilterContext* dropFilterAST) const
+    {
+        return {bindIdentifier(dropFilterAST->attr), bindLiteral(dropFilterAST->value)};
+    }
+
     StatementOutputFormat bindFormat(AntlrSQLParser::ShowFormatContext* formatAST) const
     {
         if (formatAST->TEXT() != nullptr)
@@ -110,28 +116,70 @@ public:
     CreatePhysicalSourceStatement
     bindCreatePhysicalSourceStatement(AntlrSQLParser::CreatePhysicalSourceDefinitionContext* physicalSourceDefAST) const
     {
-        const auto logicalSourceName = bindIdentifier(physicalSourceDefAST->logicalSource->strictIdentifier());
-        const auto logicalSourceOpt = sourceCatalog->getLogicalSource(logicalSourceName);
-        if (not logicalSourceOpt.has_value())
-        {
-            throw UnknownSourceName("{}", logicalSourceName);
-        }
+        const auto logicalSourceName = LogicalSourceName(bindIdentifier(physicalSourceDefAST->logicalSource->strictIdentifier()));
         /// TODO #764 use normal identifiers for types
         const std::string type = physicalSourceDefAST->type->getText();
         auto configOptions = [&]()
         {
-            if (physicalSourceDefAST->options != nullptr)
+            if (physicalSourceDefAST->optionsClause() != nullptr)
             {
-                return bindConfigOptions(physicalSourceDefAST->options->namedConfigExpression());
+                return bindConfigOptions(physicalSourceDefAST->optionsClause()->options->namedConfigExpression());
             }
             return ConfigMap{};
         }();
 
         const auto parserConfig = getParserConfig(configOptions);
-        const auto sourceConfig = getSourceConfig(configOptions);
+        auto sourceConfig = getSourceConfig(configOptions);
 
         return CreatePhysicalSourceStatement{
-            .attachedTo = logicalSourceOpt.value(), .sourceType = type, .sourceConfig = sourceConfig, .parserConfig = parserConfig};
+            .attachedTo = logicalSourceName, .sourceType = type, .sourceConfig = sourceConfig, .parserConfig = parserConfig};
+    }
+
+    CreateWorkerStatement bindCreateWorkerStatement(AntlrSQLParser::CreateWorkerDefinitionContext* workerDefAST) const
+    {
+        auto configs = workerDefAST->optionsClause()
+            ? bindConfigOptionsWithDuplicates(workerDefAST->optionsClause()->options->namedConfigExpression())
+            : ConfigMultiMap{};
+
+        auto capacity = [&] -> std::optional<size_t>
+        {
+            auto it = std::ranges::find_if(configs, [](const auto& key) { return key.first.size() == 1 && key.first[0] == "CAPACITY"; });
+            if (it != configs.end())
+            {
+                Literal* literalOpt = std::get_if<Literal>(&it->second);
+                if (literalOpt && std::holds_alternative<uint64_t>(*literalOpt))
+                {
+                    return static_cast<size_t>(std::get<uint64_t>(*literalOpt));
+                }
+                throw InvalidQuerySyntax("Capacity must be an unsigned integer literal");
+            }
+            return std::nullopt;
+        }();
+
+        auto downStreams = [&] -> std::vector<std::string>
+        {
+            return configs
+                | std::views::filter([](const auto& option) { return option.first.size() == 1 && option.first[0] == "DOWNSTREAM"; })
+                | std::views::values
+                | std::views::transform(
+                       [](const auto& value)
+                       {
+                           const Literal* literalOpt = std::get_if<Literal>(&value);
+                           if (literalOpt && std::holds_alternative<std::string>(*literalOpt))
+                           {
+                               return URI(std::get<std::string>(*literalOpt)).toString();
+                           }
+                           throw InvalidQuerySyntax("Capacity must be an unsigned integer literal");
+                       })
+                | std::ranges::to<std::vector<std::string>>();
+        }();
+
+
+        return CreateWorkerStatement{
+            .host = URI(bindStringLiteral(workerDefAST->hostaddr)).toString(),
+            .grpc = URI(bindStringLiteral(workerDefAST->grpcaddr)).toString(),
+            .capacity = capacity,
+            .downstream = downStreams};
     }
 
     CreateSinkStatement bindCreateSinkStatement(AntlrSQLParser::CreateSinkDefinitionContext* sinkDefAST) const
@@ -140,9 +188,9 @@ public:
         const auto sinkType = sinkDefAST->type->getText();
         const auto configOptions = [&]()
         {
-            if (sinkDefAST->options != nullptr)
+            if (sinkDefAST->optionsClause() != nullptr)
             {
-                return bindConfigOptions(sinkDefAST->options->namedConfigExpression());
+                return bindConfigOptions(sinkDefAST->optionsClause()->options->namedConfigExpression());
             }
             return ConfigMap{};
         }();
@@ -175,6 +223,10 @@ public:
         {
             return bindCreateSinkStatement(sinkDefAST);
         }
+        if (auto* const workerDefAST = createAST->createDefinition()->createWorkerDefinition(); workerDefAST != nullptr)
+        {
+            return bindCreateWorkerStatement(workerDefAST);
+        }
         throw InvalidStatement("Unrecognized CREATE statement");
     }
 
@@ -204,17 +256,12 @@ public:
         const AntlrSQLParser::ShowPhysicalSourcesSubjectContext* physicalSourcesSubject,
         AntlrSQLParser::ShowFormatContext* showFormat) const
     {
-        std::optional<LogicalSource> logicalSource{};
+        std::optional<LogicalSourceName> logicalSourceName{};
         const std::optional<StatementOutputFormat> format
             = showFormat != nullptr ? std::make_optional(bindFormat(showFormat)) : std::nullopt;
         if (physicalSourcesSubject->logicalSourceName != nullptr)
         {
-            const auto logicalSourceName = bindIdentifier(physicalSourcesSubject->logicalSourceName);
-            logicalSource = sourceCatalog->getLogicalSource(logicalSourceName);
-            if (not logicalSource.has_value())
-            {
-                throw UnknownSourceName("There is no logical source with name {}", logicalSourceName);
-            }
+            logicalSourceName = LogicalSourceName(bindIdentifier(physicalSourcesSubject->logicalSourceName));
         }
         if (showFilter != nullptr)
         {
@@ -227,9 +274,9 @@ public:
             {
                 throw InvalidQuerySyntax("Filter value for SHOW PHYSICAL SOURCES must be an unsigned integer");
             }
-            return ShowPhysicalSourcesStatement{.logicalSource = logicalSource, .id = std::get<uint64_t>(value), .format = format};
+            return ShowPhysicalSourcesStatement{.logicalSource = logicalSourceName, .id = std::get<uint64_t>(value), .format = format};
         }
-        return ShowPhysicalSourcesStatement{.logicalSource = logicalSource, .id = std::nullopt, .format = format};
+        return ShowPhysicalSourcesStatement{.logicalSource = logicalSourceName, .id = std::nullopt, .format = format};
     }
 
     ShowSinksStatement
@@ -265,11 +312,11 @@ public:
             {
                 throw InvalidQuerySyntax("Filter for SHOW QUERIES must be on id attribute");
             }
-            if (not std::holds_alternative<uint64_t>(value))
+            if (not std::holds_alternative<std::string>(value))
             {
-                throw InvalidQuerySyntax("Filter value for SHOW QUERIES must be an unsigned integer");
+                throw InvalidQuerySyntax("Filter value for SHOW QUERIES must be a string");
             }
-            return ShowQueriesStatement{.id = QueryId{std::get<uint64_t>(value)}, .format = format};
+            return ShowQueriesStatement{.id = DistributedQueryId{std::get<std::string>(value)}, .format = format};
         }
         return ShowQueriesStatement{.id = std::nullopt, .format = format};
     }
@@ -303,39 +350,66 @@ public:
 
     Statement bindDropStatement(AntlrSQLParser::DropStatementContext* dropAst) const
     {
+        const auto* const dropFilter = dropAst->dropFilter();
+        PRECONDITION(dropFilter != nullptr, "Drop statement must have a WHERE filter");
+        const auto [attr, value] = bindDropFilter(dropFilter);
+
         if (AntlrSQLParser::DropSourceContext* dropSourceAst = dropAst->dropSubject()->dropSource(); dropSourceAst != nullptr)
         {
             if (const auto* const logicalSourceSubject = dropSourceAst->dropLogicalSourceSubject(); logicalSourceSubject != nullptr)
             {
-                if (const auto logicalSourceName = bindIdentifier(logicalSourceSubject->name);
-                    sourceCatalog->containsLogicalSource(logicalSourceName))
+                if (attr != "NAME")
                 {
-                    if (const auto logicalSource = sourceCatalog->getLogicalSource(logicalSourceName); logicalSource.has_value())
-                    {
-                        return DropLogicalSourceStatement{*logicalSource};
-                    }
-                    throw UnknownSourceName(logicalSourceSubject->name->getText());
+                    throw InvalidQuerySyntax("Filter for DROP LOGICAL SOURCE must be on NAME attribute");
                 }
+                if (not std::holds_alternative<std::string>(value))
+                {
+                    throw InvalidQuerySyntax("Filter value for DROP LOGICAL SOURCE must be a string");
+                }
+                const auto logicalSourceName = LogicalSourceName(std::get<std::string>(value));
+                return DropLogicalSourceStatement{logicalSourceName};
             }
             if (const auto* const physicalSourceSubject = dropSourceAst->dropPhysicalSourceSubject(); physicalSourceSubject != nullptr)
             {
-                if (const auto physicalSource
-                    = sourceCatalog->getPhysicalSource(PhysicalSourceId{bindUnsignedIntegerLiteral(physicalSourceSubject->id)});
+                if (attr != "ID")
+                {
+                    throw InvalidQuerySyntax("Filter for DROP PHYSICAL SOURCE must be on ID attribute");
+                }
+                if (not std::holds_alternative<uint64_t>(value))
+                {
+                    throw InvalidQuerySyntax("Filter value for DROP PHYSICAL SOURCE must be an unsigned integer");
+                }
+                if (const auto physicalSource = sourceCatalog->getPhysicalSource(PhysicalSourceId{std::get<uint64_t>(value)});
                     physicalSource.has_value())
                 {
                     return DropPhysicalSourceStatement{*physicalSource};
                 }
-                throw UnknownSourceName("There is no physical source with id {}", physicalSourceSubject->id->getText());
+                throw UnknownSourceName("There is no physical source with id {}", std::get<uint64_t>(value));
             }
         }
         else if (const auto* const dropQueryAst = dropAst->dropSubject()->dropQuery(); dropQueryAst != nullptr)
         {
-            const auto id = QueryId{std::stoul(dropQueryAst->id->getText())};
-            return DropQueryStatement{id};
+            if (attr != "ID")
+            {
+                throw InvalidQuerySyntax("Filter for DROP QUERY must be on ID attribute");
+            }
+            if (not std::holds_alternative<std::string>(value))
+            {
+                throw InvalidQuerySyntax("Filter value for DROP QUERY must be a string");
+            }
+            return DropQueryStatement{.id = DistributedQueryId(std::get<std::string>(value))};
         }
         else if (const auto* const dropSinkAst = dropAst->dropSubject()->dropSink(); dropSinkAst != nullptr)
         {
-            const auto sinkName = bindIdentifier(dropSinkAst->name);
+            if (attr != "NAME")
+            {
+                throw InvalidQuerySyntax("Filter for DROP SINK must be on NAME attribute");
+            }
+            if (not std::holds_alternative<std::string>(value))
+            {
+                throw InvalidQuerySyntax("Filter value for DROP SINK must be a string");
+            }
+            const auto sinkName = std::get<std::string>(value);
             return DropSinkStatement{sinkName};
         }
         throw InvalidStatement("Unrecognized DROP statement");
@@ -343,10 +417,6 @@ public:
 
     std::expected<Statement, Exception> bind(AntlrSQLParser::StatementContext* statementAST) const
     {
-        if (statementAST->query() != nullptr)
-        {
-            return queryBinder(statementAST->query());
-        }
         try
         {
             if (auto* const createAST = statementAST->createStatement(); createAST != nullptr)
@@ -361,9 +431,31 @@ public:
             {
                 return bindDropStatement(dropAst);
             }
-            if (auto* const queryAst = statementAST->query(); queryAst != nullptr)
+            if (auto* const explainStatementAST = statementAST->explainStatement())
             {
-                return queryBinder(queryAst);
+                INVARIANT(explainStatementAST->query() != nullptr, "Should be enforced by antlr");
+                return ExplainQueryStatement{queryBinder(explainStatementAST->query())};
+            }
+            if (auto* const queryAst = statementAST->queryWithOptions(); queryAst != nullptr)
+            {
+                std::optional<std::string> queryId;
+                if (queryAst->optionsClause() != nullptr)
+                {
+                    auto options = bindConfigOptions(queryAst->optionsClause()->options->namedConfigExpression());
+                    if (auto optionsIter = options.find("QUERY"); optionsIter != options.end())
+                    {
+                        if (auto idIter = optionsIter->second.find("ID"); idIter != optionsIter->second.end())
+                        {
+                            auto* literal = std::get_if<Literal>(&idIter->second);
+                            if ((literal == nullptr) || !std::holds_alternative<std::string>(*literal))
+                            {
+                                throw InvalidQuerySyntax("Query id must be a string");
+                            }
+                            queryId = std::get<std::string>(*literal);
+                        }
+                    }
+                }
+                return QueryStatement{.plan = queryBinder(queryAst->query()), .id = queryId};
             }
 
             throw InvalidStatement(statementAST->toString());

@@ -25,6 +25,8 @@ namespace NES
 class SingleNodeWorkerConfiguration final : public BaseConfiguration
 {
 public:
+    ScalarOption<NES::URI> connection = {"connection", "Connection name. This is the {Hostname}:{PORT}"};
+
     /// GRPC Server Address URI. By default, it binds to any address and listens on port 8080
     ScalarOption<NES::URI> grpcAddressUri
         = {"grpc",
@@ -41,8 +43,32 @@ connections.  Valid values include dns:///localhost:1234,
            "false",
            "Enable Google Event Trace logging that generates Chrome tracing compatible JSON files for performance analysis."};
 
+    /// Enable etcd-based reconciler for pull-based query management
+    BoolOption enableReconciler
+        = {"enable_reconciler",
+           "false",
+           "Enable the reconciler that polls etcd for query assignments."};
+
+    /// etcd endpoints for reconciler
+    ScalarOption<std::string> etcdEndpoints
+        = {"etcd_endpoints",
+           "http://etcd:2379",
+           "etcd endpoint URL for query state storage."};
+
+    /// etcd key prefix
+    ScalarOption<std::string> etcdKeyPrefix
+        = {"etcd_key_prefix",
+           "/nes/queries/",
+           "Key prefix for query storage in etcd."};
+
+    /// Reconciler poll interval in milliseconds
+    ScalarOption<uint32_t> reconcilerPollIntervalMs
+        = {"reconciler_poll_interval_ms",
+           "1000",
+           "How often the reconciler polls etcd for changes (milliseconds)."};
+
 protected:
-    std::vector<BaseOption*> getOptions() override { return {&workerConfiguration, &grpcAddressUri, &enableGoogleEventTrace}; }
+    std::vector<BaseOption*> getOptions() override;
 
     template <typename T>
     friend void generateHelp(std::ostream& ostream);

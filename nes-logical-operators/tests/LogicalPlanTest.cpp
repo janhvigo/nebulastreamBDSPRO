@@ -19,13 +19,9 @@
 #include <unordered_map>
 #include <utility>
 
-#include <gmock/gmock-matchers.h>
 #include <gtest/gtest.h>
 
-#include <Configurations/Descriptor.hpp>
 #include <Functions/FieldAccessLogicalFunction.hpp>
-#include <Identifiers/Identifiers.hpp>
-#include <Identifiers/NESStrongType.hpp>
 #include <Operators/LogicalOperator.hpp>
 #include <Operators/SelectionLogicalOperator.hpp>
 #include <Operators/Sinks/SinkLogicalOperator.hpp>
@@ -51,7 +47,8 @@ protected:
                   const std::unordered_map<std::string, std::string> dummyParserConfig
                       = {{"type", "CSV"}, {"tupelDelemiter", "\n"}, {"fieldDelemiter", ","}};
                   auto dummySourceDescriptor
-                      = sourceCatalog.addPhysicalSource(logicalSource, "File", {{"file_path", "/dev/null"}}, dummyParserConfig).value();
+                      = sourceCatalog.addPhysicalSource(logicalSource, "File", "localhost", {{"file_path", "/dev/null"}}, dummyParserConfig)
+                            .value();
                   return LogicalOperator{SourceDescriptorLogicalOperator(std::move(dummySourceDescriptor))};
               }())
         , selectionOp{SelectionLogicalOperator(FieldAccessLogicalFunction("logicalfunction"))}
@@ -76,10 +73,8 @@ TEST_F(LogicalPlanTest, SingleRootConstructor)
 TEST_F(LogicalPlanTest, MultipleRootsConstructor)
 {
     const std::vector roots = {sourceOp, selectionOp};
-    const auto queryId = QueryId(1);
-    LogicalPlan plan(queryId, roots);
+    const LogicalPlan plan(roots);
     EXPECT_EQ(plan.getRootOperators().size(), 2);
-    EXPECT_EQ(plan.getQueryId(), queryId);
     EXPECT_EQ(plan.getRootOperators()[0], sourceOp);
     EXPECT_EQ(plan.getRootOperators()[1], selectionOp);
 }

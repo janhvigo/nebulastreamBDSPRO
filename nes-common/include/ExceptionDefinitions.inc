@@ -40,6 +40,7 @@ EXCEPTION(CannotInferStamp, 2007, "cannot infer stamp")
 EXCEPTION(UnsupportedQuery, 2008, "specified query is (currently) not supported")
 EXCEPTION(InvalidIdentifier, 2009, "invalid identifier")
 EXCEPTION(InvalidLiteral, 2010, "invalid literal")
+EXCEPTION(QueryAlreadyRegistered, 2011, "query already registered")
 
 /// 21XX Errors during query optimization & compilation
 EXCEPTION(UnknownWindowingStrategy, 2100, "unknown windowing strategy")
@@ -71,6 +72,12 @@ EXCEPTION(SourceAlreadyExists, 2125, "source already exists")
 EXCEPTION(QueryCompilerError, 2126, "query compiler / backend throwed an error")
 EXCEPTION(UnknownSinkName, 2127, "unknown sink name")
 EXCEPTION(SinkAlreadyExists, 2128, "sink already exists")
+
+/// 23XX Distributed
+EXCEPTION(PlacementFailure, 2300, "could not place all operators")
+EXCEPTION(InvalidTopology, 2301, "topology is in an invalid state")
+EXCEPTION(UnknownWorker, 2302, "worker does not exist")
+EXCEPTION(DistributedFailure, 2303, "multiple failures")
 
 /// 22XX NebuLI
 EXCEPTION(QueryDescriptionNotReadable, 2200, "could not read query description")

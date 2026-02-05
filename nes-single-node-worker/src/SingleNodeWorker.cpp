@@ -14,10 +14,15 @@
 
 #include <SingleNodeWorker.hpp>
 
-#include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <random>
+#include <string>
 #include <utility>
 #include <unistd.h>
 #include <Identifiers/Identifiers.hpp>
@@ -25,22 +30,36 @@
 #include <Identifiers/NESStrongTypeFormat.hpp>
 #include <Listeners/QueryLog.hpp>
 #include <Plans/LogicalPlan.hpp>
+#include <Runtime/Execution/QueryStatus.hpp>
 #include <Runtime/NodeEngineBuilder.hpp>
 #include <Runtime/QueryTerminationType.hpp>
+#include <Util/Logger/impl/NesLogger.hpp>
 #include <Util/PlanRenderer.hpp>
 #include <Util/Pointers.hpp>
+#include <Util/UUID.hpp>
 #include <cpptrace/from_current.hpp>
 #include <CompositeStatisticListener.hpp>
 #include <ErrorHandling.hpp>
 #include <GoogleEventTracePrinter.hpp>
 #include <QueryCompiler.hpp>
 #include <QueryOptimizer.hpp>
+#include <Reconciler.hpp>
 #include <SingleNodeWorkerConfiguration.hpp>
+#include <WorkerStatus.hpp>
+
+extern void initReceiverService(const std::string& connectionAddr, const NES::WorkerId& workerId);
+extern void initSenderService(const std::string& connectionAddr, const NES::WorkerId& workerId);
 
 namespace NES
 {
 
-SingleNodeWorker::~SingleNodeWorker() = default;
+SingleNodeWorker::~SingleNodeWorker()
+{
+    if (reconciler) {
+        reconciler->stop();
+    }
+}
+
 SingleNodeWorker::SingleNodeWorker(SingleNodeWorker&& other) noexcept = default;
 SingleNodeWorker& SingleNodeWorker::operator=(SingleNodeWorker&& other) noexcept = default;
 
@@ -59,24 +78,48 @@ SingleNodeWorker::SingleNodeWorker(const SingleNodeWorkerConfiguration& configur
 
     optimizer = std::make_unique<QueryOptimizer>(configuration.workerConfiguration.defaultQueryExecution);
     compiler = std::make_unique<QueryCompilation::QueryCompiler>();
+
+    if (!configuration.connection.getValue().empty())
+    {
+        initReceiverService(configuration.connection.getValue().toString(), workerId);
+        initSenderService(configuration.connection.getValue().toString(), workerId);
+    }
+
+    // Start reconciler if enabled via environment variable
+    const char* enableReconciler = std::getenv("NES_ENABLE_RECONCILER");
+    if (enableReconciler && std::string(enableReconciler) == "true")
+    {
+        const char* etcdEndpoints = std::getenv("NES_ETCD_ENDPOINTS");
+        reconciler = std::make_unique<Reconciler>(
+            *this,
+            configuration.grpcAddressUri.getValue().toString(),
+            etcdEndpoints ? etcdEndpoints : "http://etcd:2379"
+        );
+        reconciler->start();
+        NES_INFO("SingleNodeWorker: Reconciler started");
+    }
 }
 
-/// This is a workaround to get again unique queryId after our initial worker refactoring.
-/// We might want to move this to the engine.
-static std::atomic queryIdCounter = INITIAL<QueryId>.getRawValue();
-
-std::expected<QueryId, Exception> SingleNodeWorker::registerQuery(LogicalPlan plan) noexcept
+std::expected<LocalQueryId, Exception> SingleNodeWorker::registerQuery(LogicalPlan plan) noexcept
 {
     CPPTRACE_TRY
     {
-        plan.setQueryId(QueryId(queryIdCounter++));
+        /// Check if the plan already has a query ID
+        if (plan.getQueryId() == INVALID_LOCAL_QUERY_ID)
+        {
+            plan.setQueryId(LocalQueryId(generateUUID()));
+        }
+
+        const LogContext context("queryId", plan.getQueryId());
+
         auto queryPlan = optimizer->optimize(plan);
-        listener->onEvent(SubmitQuerySystemEvent{queryPlan.getQueryId(), explain(plan, ExplainVerbosity::Debug)});
+        listener->onEvent(SubmitQuerySystemEvent{plan.getQueryId(), explain(plan, ExplainVerbosity::Debug)});
         auto request = std::make_unique<QueryCompilation::QueryCompilationRequest>(queryPlan);
         request->dumpCompilationResult = configuration.workerConfiguration.dumpQueryCompilationIntermediateRepresentations.getValue();
         auto result = compiler->compileQuery(std::move(request));
-        INVARIANT(result, "expected successfull query compilation or exception, but got nothing");
-        return nodeEngine->registerCompiledQueryPlan(std::move(result));
+        INVARIANT(result, "expected successful query compilation or exception, but got nothing");
+        nodeEngine->registerCompiledQueryPlan(plan.getQueryId(), std::move(result));
+        return plan.getQueryId();
     }
     CPPTRACE_CATCH(...)
     {
@@ -85,11 +128,11 @@ std::expected<QueryId, Exception> SingleNodeWorker::registerQuery(LogicalPlan pl
     std::unreachable();
 }
 
-std::expected<void, Exception> SingleNodeWorker::startQuery(QueryId queryId) noexcept
+std::expected<void, Exception> SingleNodeWorker::startQuery(LocalQueryId queryId) noexcept
 {
     CPPTRACE_TRY
     {
-        PRECONDITION(queryId != INVALID_QUERY_ID, "QueryId must be not invalid!");
+        PRECONDITION(queryId != INVALID_LOCAL_QUERY_ID, "QueryId must be not invalid!");
         nodeEngine->startQuery(queryId);
         return {};
     }
@@ -100,11 +143,11 @@ std::expected<void, Exception> SingleNodeWorker::startQuery(QueryId queryId) noe
     std::unreachable();
 }
 
-std::expected<void, Exception> SingleNodeWorker::stopQuery(QueryId queryId, QueryTerminationType type) noexcept
+std::expected<void, Exception> SingleNodeWorker::stopQuery(LocalQueryId queryId, QueryTerminationType type) noexcept
 {
     CPPTRACE_TRY
     {
-        PRECONDITION(queryId != INVALID_QUERY_ID, "QueryId must be not invalid!");
+        PRECONDITION(queryId != INVALID_LOCAL_QUERY_ID, "QueryId must be not invalid!");
         nodeEngine->stopQuery(queryId, type);
         return {};
     }
@@ -115,11 +158,11 @@ std::expected<void, Exception> SingleNodeWorker::stopQuery(QueryId queryId, Quer
     std::unreachable();
 }
 
-std::expected<void, Exception> SingleNodeWorker::unregisterQuery(QueryId queryId) noexcept
+std::expected<void, Exception> SingleNodeWorker::unregisterQuery(LocalQueryId queryId) noexcept
 {
     CPPTRACE_TRY
     {
-        PRECONDITION(queryId != INVALID_QUERY_ID, "QueryId must be not invalid!");
+        PRECONDITION(queryId != INVALID_LOCAL_QUERY_ID, "QueryId must be not invalid!");
         nodeEngine->unregisterQuery(queryId);
         return {};
     }
@@ -130,7 +173,7 @@ std::expected<void, Exception> SingleNodeWorker::unregisterQuery(QueryId queryId
     std::unreachable();
 }
 
-std::expected<LocalQueryStatus, Exception> SingleNodeWorker::getQueryStatus(QueryId queryId) const noexcept
+std::expected<LocalQueryStatus, Exception> SingleNodeWorker::getQueryStatus(LocalQueryId queryId) const noexcept
 {
     CPPTRACE_TRY
     {
@@ -148,7 +191,57 @@ std::expected<LocalQueryStatus, Exception> SingleNodeWorker::getQueryStatus(Quer
     std::unreachable();
 }
 
-std::optional<QueryLog::Log> SingleNodeWorker::getQueryLog(QueryId queryId) const
+WorkerStatus SingleNodeWorker::getWorkerStatus(std::chrono::system_clock::time_point after) const
+{
+    const std::chrono::system_clock::time_point until = std::chrono::system_clock::now();
+    const auto summaries = nodeEngine->getQueryLog()->getStatus();
+    WorkerStatus status;
+    status.after = after;
+    status.until = until;
+    for (const auto& [queryId, state, metrics] : summaries)
+    {
+        switch (state)
+        {
+            case QueryState::Registered:
+                /// Ignore these for the worker status
+                break;
+            case QueryState::Started:
+                INVARIANT(metrics.start.has_value(), "If query is started, it should have a start timestamp");
+                if (metrics.start.value() >= after)
+                {
+                    status.activeQueries.emplace_back(queryId, std::nullopt);
+                }
+                break;
+            case QueryState::Running: {
+                INVARIANT(metrics.running.has_value(), "If query is running, it should have a running timestamp");
+                if (metrics.running.value() >= after)
+                {
+                    status.activeQueries.emplace_back(queryId, metrics.running.value());
+                }
+                break;
+            }
+            case QueryState::Stopped: {
+                INVARIANT(metrics.running.has_value(), "If query is stopped, it should have a running timestamp");
+                INVARIANT(metrics.stop.has_value(), "If query is stopped, it should have a stopped timestamp");
+                if (metrics.stop.value() >= after)
+                {
+                    status.terminatedQueries.emplace_back(queryId, metrics.running, metrics.stop.value(), metrics.error);
+                }
+                break;
+            }
+            case QueryState::Failed: {
+                INVARIANT(metrics.stop.has_value(), "If query has failed, it should have a stopped timestamp");
+                if (metrics.stop.value() >= after)
+                {
+                    status.terminatedQueries.emplace_back(queryId, metrics.running, metrics.stop.value(), metrics.error);
+                }
+            }
+        }
+    }
+    return status;
+}
+
+std::optional<QueryLog::Log> SingleNodeWorker::getQueryLog(LocalQueryId queryId) const
 {
     return nodeEngine->getQueryLog()->getLogForQuery(queryId);
 }

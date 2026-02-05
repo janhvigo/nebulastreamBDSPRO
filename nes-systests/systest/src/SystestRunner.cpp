@@ -37,32 +37,27 @@
 #include <utility>
 #include <variant>
 #include <vector>
+#include <Identifiers/Identifiers.hpp>
+#include <Identifiers/NESStrongType.hpp>
+#include <Listeners/QueryLog.hpp>
+#include <QueryManager/EmbeddedWorkerQuerySubmissionBackend.hpp>
+#include <QueryManager/GRPCQuerySubmissionBackend.hpp>
+#include <QueryManager/QueryManager.hpp>
+#include <Util/Logger/Logger.hpp>
+#include <Util/URI.hpp>
 #include <fmt/base.h>
 #include <fmt/color.h>
 #include <fmt/format.h>
-#include <fmt/ostream.h>
-#include <fmt/ranges.h>
-#include <folly/MPMCQueue.h>
-#include <nlohmann/json.hpp>
-
-
-#include <Identifiers/Identifiers.hpp>
-#include <Identifiers/NESStrongType.hpp>
-#include <QueryManager/EmbeddedWorkerQueryManager.hpp>
-#include <QueryManager/GRPCQueryManager.hpp>
-#include <Runtime/Execution/QueryStatus.hpp>
-#include <Util/Logger/Logger.hpp>
-#include <Util/Strings.hpp>
-#include <grpcpp/create_channel.h>
-#include <grpcpp/security/credentials.h>
-#include <nlohmann/json_fwd.hpp>
+#include <nlohmann/json.hpp> ///NOLINT(misc-include-cleaner)
+#include <DistributedQuery.hpp>
 #include <ErrorHandling.hpp>
 #include <QuerySubmitter.hpp>
-#include <SingleNodeWorker.hpp>
 #include <SingleNodeWorkerConfiguration.hpp>
-#include <SystestParser.hpp>
+#include <SystestConfiguration.hpp>
 #include <SystestResultCheck.hpp>
 #include <SystestState.hpp>
+#include <WorkerCatalog.hpp>
+#include <WorkerConfig.hpp>
 
 namespace NES::Systest
 {
@@ -139,8 +134,8 @@ std::vector<RunningQuery> runQueries(
         pending.push(*it);
     }
 
-    std::unordered_map<QueryId, std::shared_ptr<RunningQuery>> active;
-    std::unordered_map<QueryId, LocalQueryStatus> finishedDifferentialQueries;
+    std::unordered_map<DistributedQueryId, std::shared_ptr<RunningQuery>> active;
+    std::unordered_map<DistributedQueryId, DistributedQueryStatus> finishedDifferentialQueries;
     std::vector<std::shared_ptr<RunningQuery>> failed;
 
     const auto startMoreQueries = [&] -> bool
@@ -211,10 +206,9 @@ std::vector<RunningQuery> runQueries(
 
             auto& runningQuery = it->second;
 
-            if (queryStatus.state == QueryState::Failed)
+            if (queryStatus.getGlobalQueryState() == DistributedQueryState::Failed)
             {
-                INVARIANT(queryStatus.metrics.error.has_value(), "A query that failed must have a corresponding error.");
-                processQueryWithError(it->second, progressTracker, failed, queryStatus.metrics.error, queryPerformanceMessage);
+                processQueryWithError(it->second, progressTracker, failed, queryStatus.coalesceException(), queryPerformanceMessage);
                 active.erase(it);
                 continue;
             }
@@ -330,9 +324,16 @@ std::vector<RunningQuery> runQueriesAndBenchmark(
     const std::vector<SystestQuery>& queries,
     const SingleNodeWorkerConfiguration& configuration,
     nlohmann::json& resultJson,
+    const SystestClusterConfiguration& clusterConfig,
     SystestProgressTracker& progressTracker)
 {
-    auto worker = std::make_unique<EmbeddedWorkerQueryManager>(configuration);
+    auto catalog = std::make_shared<WorkerCatalog>();
+    for (const auto& [host, grpc, capacity, downstream] : clusterConfig.workers)
+    {
+        catalog->addWorker(HostAddr(host), GrpcAddr(grpc), capacity, downstream);
+    }
+
+    auto worker = std::make_unique<QueryManager>(std::move(catalog), createEmbeddedBackend(configuration));
     QuerySubmitter submitter(std::move(worker));
     std::vector<std::shared_ptr<RunningQuery>> ranQueries;
     progressTracker.reset();
@@ -359,22 +360,15 @@ std::vector<RunningQuery> runQueriesAndBenchmark(
         submitter.startQuery(queryId);
         const auto summary = submitter.finishedQueries().at(0);
 
-        if (summary.state == QueryState::Failed)
+        if (summary.getGlobalQueryState() == DistributedQueryState::Failed)
         {
-            if (summary.metrics.error.has_value())
-            {
-                NES_ERROR("Query {} has failed with: {}", queryId, summary.metrics.error->what());
-            }
-            else
-            {
-                NES_ERROR("Query {} has failed without additional error details.", queryId);
-            }
+            NES_ERROR("Query {} has failed with: {}", queryId, summary.coalesceException());
             continue;
         }
 
-        if (summary.state != QueryState::Stopped)
+        if (summary.getGlobalQueryState() != DistributedQueryState::Stopped)
         {
-            NES_ERROR("Query {} terminated in unexpected state {}", queryId, summary.state);
+            NES_ERROR("Query {} terminated in unexpected state {}", queryId, summary.getGlobalQueryState());
             continue;
         }
 
@@ -470,23 +464,51 @@ void printQueryResultToStdOut(
 std::vector<RunningQuery> runQueriesAtLocalWorker(
     const std::vector<SystestQuery>& queries,
     const uint64_t numConcurrentQueries,
+    const SystestClusterConfiguration& clusterConfig,
     const SingleNodeWorkerConfiguration& configuration,
     SystestProgressTracker& progressTracker)
 {
-    auto embeddedQueryManager = std::make_unique<EmbeddedWorkerQueryManager>(configuration);
-    QuerySubmitter submitter(std::move(embeddedQueryManager));
+    auto catalog = std::make_shared<WorkerCatalog>();
+    for (const auto& [host, grpc, capacity, downstream] : clusterConfig.workers)
+    {
+        catalog->addWorker(HostAddr(host), GrpcAddr(grpc), capacity, downstream);
+    }
+
+    QuerySubmitter submitter(std::make_unique<QueryManager>(std::move(catalog), createEmbeddedBackend(configuration)));
     return runQueries(queries, numConcurrentQueries, submitter, progressTracker, discardPerformanceMessage);
 }
 
 std::vector<RunningQuery> runQueriesAtRemoteWorker(
     const std::vector<SystestQuery>& queries,
     const uint64_t numConcurrentQueries,
-    const URI& serverURI,
+    const SystestClusterConfiguration& clusterConfig,
     SystestProgressTracker& progressTracker)
 {
-    auto remoteQueryManager = std::make_unique<GRPCQueryManager>(CreateChannel(serverURI.toString(), grpc::InsecureChannelCredentials()));
+    auto catalog = std::make_shared<WorkerCatalog>();
+    for (const auto& [host, grpc, capacity, downstream] : clusterConfig.workers)
+    {
+        catalog->addWorker(HostAddr(host), GrpcAddr(grpc), capacity, downstream);
+    }
+
+    /// Running the Systest against a remote worker setup cannot use configuration overrides as the worker configuration is not handled
+    /// by the systest tool. Currently we will skip any query which has a configuration override.
+    const auto queriesWithoutConfigurationOverrides
+        = queries
+        | std::views::filter(
+              [](const auto& query)
+              {
+                  if (!query.configurationOverride.overrideParameters.empty())
+                  {
+                      fmt::println("Skipping test {} because it is has a configuration override", query.testName);
+                      return false;
+                  }
+                  return true;
+              })
+        | std::ranges::to<std::vector>();
+
+    auto remoteQueryManager = std::make_unique<QueryManager>(std::move(catalog), createGRPCBackend());
     QuerySubmitter submitter(std::move(remoteQueryManager));
-    return runQueries(queries, numConcurrentQueries, submitter, progressTracker, discardPerformanceMessage);
+    return runQueries(queriesWithoutConfigurationOverrides, numConcurrentQueries, submitter, progressTracker, discardPerformanceMessage);
 }
 
 }

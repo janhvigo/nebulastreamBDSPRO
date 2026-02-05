@@ -11,8 +11,22 @@
 # limitations under the License.
 
 add_source_files(nes-query-manager-grpc
-        GRPCQueryManager.cpp
+        GRPCQuerySubmissionBackend.cpp
+        QueryManager.cpp
+        EtcdQueryStore.cpp
 )
 
 add_source_files(nes-query-manager-embedded
-        EmbeddedWorkerQueryManager.cpp)
+        EmbeddedWorkerQuerySubmissionBackend.cpp)
+
+add_source_files(nes-query-manager-grpc
+        GRPCQuerySubmissionBackend.cpp
+        QueryManager.cpp
+        FileQueryPlanStore.cpp
+        EtcdQueryStore.cpp
+)
+
+add_source_files(nes-query-manager-embedded
+        EmbeddedWorkerQuerySubmissionBackend.cpp
+        FileQueryPlanStore.cpp
+)

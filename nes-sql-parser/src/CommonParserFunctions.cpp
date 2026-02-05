@@ -22,18 +22,17 @@
 #include <ranges>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
-
-#include <DataTypes/DataTypeProvider.hpp>
-#include <Util/Overloaded.hpp>
-#include <Util/Strings.hpp>
-
 #include <AntlrSQLParser.h>
 #include <DataTypes/DataType.hpp>
+#include <DataTypes/DataTypeProvider.hpp>
 #include <DataTypes/Schema.hpp>
+#include <Util/Overloaded.hpp>
+#include <Util/Strings.hpp>
 #include <ErrorHandling.hpp>
 
 namespace NES
@@ -92,6 +91,31 @@ ConfigMap bindConfigOptions(const std::vector<AntlrSQLParser::NamedConfigExpress
         {
             throw InvalidConfigParameter("Duplicate option for source: {}", configOption->name->getText());
         }
+    }
+    return boundConfigOptions;
+}
+
+ConfigMultiMap bindConfigOptionsWithDuplicates(const std::vector<AntlrSQLParser::NamedConfigExpressionContext*>& configOptions)
+{
+    ConfigMultiMap boundConfigOptions;
+    for (auto* const configOption : configOptions)
+    {
+        std::vector<std::string> path;
+        for (const auto& pathSegment : configOption->name->strictIdentifier())
+        {
+            path.push_back(bindIdentifier(pathSegment));
+        }
+
+        std::variant<Literal, Schema> value{};
+        if (configOption->constant() != nullptr)
+        {
+            value = bindLiteral(configOption->constant());
+        }
+        else if (configOption->schema() != nullptr)
+        {
+            value = bindSchema(configOption->schema()->schemaDefinition());
+        }
+        boundConfigOptions.emplace_back(std::move(path), value);
     }
     return boundConfigOptions;
 }
@@ -168,46 +192,25 @@ std::optional<Schema> getSinkSchema(ConfigMap configOptions)
     return getSchema(std::move(configOptions), "SINK");
 }
 
+namespace
+{
+std::string bindString(std::string_view view)
+{
+    return std::string(view.substr(1, view.size() - 2));
+}
+}
+
 std::string bindStringLiteral(AntlrSQLParser::StringLiteralContext* stringLiteral)
 {
     PRECONDITION(stringLiteral->getText().size() > 1, "String literal must have at least two characters for quotation marks");
-    bool inEscapeSequence = false;
-    std::stringstream ss;
-    for (uint32_t i = 1; i < stringLiteral->getText().size() - 1; i++)
-    {
-        const char character = stringLiteral->getText()[i];
-        if (inEscapeSequence)
-        {
-            switch (character)
-            {
-                case 'n':
-                    ss << '\n';
-                    break;
-                case 'r':
-                    ss << '\r';
-                    break;
-                case 't':
-                    ss << '\t';
-                    break;
-                case '\\':
-                    ss << '\\';
-                default:
-                    throw InvalidLiteral(R"(invalid escape sequence '\{}' in literal "{}")", character, stringLiteral->getText());
-            }
-        }
-        else
-        {
-            if (character == '\\')
-            {
-                inEscapeSequence = true;
-            }
-            else
-            {
-                ss << character;
-            }
-        }
-    }
-    return ss.str();
+    return bindString(stringLiteral->getText());
+}
+
+std::string bindStringLiteral(antlr4::Token* stringLiteral)
+{
+    PRECONDITION(stringLiteral->getText().size() > 1, "String literal must have at least two characters for quotation marks");
+    PRECONDITION(stringLiteral->getType() == AntlrSQLParser::STRING, "Attempting to bind a non string token to a string literal");
+    return bindString(stringLiteral->getText());
 }
 
 int64_t bindIntegerLiteral(AntlrSQLParser::IntegerLiteralContext* integerLiteral)
